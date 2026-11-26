@@ -4,7 +4,7 @@
 
 **A centrally-configured, SSH-powered deployment tool built with Go.**
 
-Deploy your applications to any remote server simply, repeatably, and with style.
+Deploy your applications to any remote Linux server simply and repeatably.
 
 [![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go)](https://golang.org/)
 [![Version](https://img.shields.io/badge/Release-v2.0.1-blue.svg)](https://github.com/Ermi9s/Ritta/releases)
@@ -21,154 +21,75 @@ Deploy your applications to any remote server simply, repeatably, and with style
 
 ## Table of Contents
 
-- [What is Ritta?](#what-is-ritta)
-- [What's New in Ritta 2.0?](#whats-new-in-ritta-20)
-- [Why Ritta?](#why-ritta)
-- [Deployment Lifecycle](#deployment-lifecycle)
-- [Supported Providers](#supported-providers)
-  - [Reverse Proxy Providers](#reverse-proxy-providers)
-  - [TLS Providers](#tls-providers)
-- [Getting Started](#getting-started)
+- [How Ritta Works](#how-ritta-works)
+- [Setup Guide](#setup-guide)
   - [Prerequisites](#prerequisites)
   - [Installation](#installation)
-  - [Quick Start](#quick-start)
+  - [Step-by-Step Setup](#step-by-step-setup)
+- [Environments (`--env`) & Credentials](#environments---env--credentials)
+  - [How `--env` Works (`all`, `staging`, `production`)](#how---env-works-all-staging-production)
+  - [Variable Expansion & `.env.deploy`](#variable-expansion--envdeploy)
 - [CLI Reference](#cli-reference)
-  - [ritta init](#ritta-init)
-  - [ritta validate](#ritta-validate)
-  - [ritta deploy](#ritta-deploy)
-  - [ritta nginx sync](#ritta-nginx-sync)
 - [Configuration Reference (`rittaConfig.yaml`)](#configuration-reference-rittaconfigyaml)
-- [Deployment Directory & Nginx Structure](#deployment-directory--nginx-structure)
-- [Environment & Credential Management](#environment--credential-management)
-- [Terminal UI & Scrollable Logs](#terminal-ui--scrollable-logs)
-- [Safety, Rollback & Locking](#safety-rollback--locking)
-- [Contributing](#contributing)
-- [License](#license)
+- [Contributing & License](#contributing--license)
 
 ---
 
-## What is Ritta?
+## How Ritta Works
 
-Ritta is a lightweight, modern CLI deployment tool. Describe **how** your application should be deployed in a single YAML configuration file, then let Ritta connect to your remote server over SSH, provision dependencies, deploy environment files, build and run your services, configure modular Nginx reverse proxies with automatic Let's Encrypt SSL bootstrapping, and monitor health—all while streaming real-time status in an interactive terminal UI.
+Ritta runs from your local machine (or CI) over SSH with **no agent or daemon required on the server**. When you run `ritta deploy`, it executes these steps in order:
 
----
-
-## What's New in Ritta 2.0?
-
-Ritta 2.0 is a major upgrade focused on production-grade web infrastructure, modular proxy management, and deployment reliability:
-
-- 🚀 **Modular Nginx Directory Sync**: Full synchronization of local `deploy/nginx/` configs directly to remote `/etc/nginx/conf.d/` and `/etc/nginx/sites-available/` with automated symlinking to `sites-enabled/`.
-- 🌐 **Dedicated Nginx CLI Subcommand**: Run `ritta nginx sync` to update, validate, and reload reverse proxy configurations independently without triggering a full code deployment.
-- 🎯 **Environment Scoping (`--env`)**: Target specific deployment tiers (`--env staging`, `--env production`, or `--env all`) to activate matching Nginx virtual hosts and application scopes.
-- 🔒 **Two-Phase ACME/SSL Bootstrapping**: Completely solves the classic chicken-and-egg SSL deadlock on fresh servers. Bootstraps an HTTP challenge server, issues certificates via Certbot webroot mode, and seamlessly upgrades to full HTTPS.
-- 🛡️ **Multi-Tenant Safe Archival**: Scoped configuration archiving that targets only this project's domains—never disturbing co-hosted applications on the same VPS.
-- 🔄 **Automatic Nginx Validation & Rollback**: Validates new Nginx configurations with `nginx -t` before reloading; automatically reverts symlinks if syntax validation fails.
-- ⚙️ **Dynamic Variable Expansion & Smart Credential Fallbacks**: Support for `${VAR}` and `${VAR:-default}` syntax, precedence-based `.env.deploy` loading, and automatic fallbacks to standard VPS environment variables (`VPS_HOST`, `VPS_USER`, `VPS_PORT`, `VPS_KEY`).
-- 📜 **Interactive Scrollable TUI**: View real-time logs with keyboard scrolling (`↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End`), powered by thread-safe logging.
+1. **Connect & Lock:** Connects via SSH (key auth) and acquires a remote lock (`/tmp/ritta-<hash>.lock`) so two deployments cannot overlap.
+2. **Setup Script:** Uploads and runs `rittaScript.sh` with `sudo` to install server dependencies (`git`, `nginx`, `certbot`, etc.).
+3. **Source:** Clones/pulls your `git` branch (or verifies an `existing` remote directory).
+4. **Files & Env:** Uploads configured `file` entries (and `.env` files if `--scan-env` is set) via SFTP.
+5. **Build & Run:** Runs your `build.command`, then starts `run.command` (automatically wrapping non-daemon commands in `nohup`).
+6. **Health Check:** Polls `health.command` until it succeeds. If `build`, `run`, or `health` fails on a Git deploy, Ritta **rolls back** to the previous commit.
+7. **TLS (Let's Encrypt):** If `tls` is configured, temporarily bootstraps HTTP challenge blocks so Certbot can issue certificates via `/var/www/certbot`.
+8. **Nginx Sync:** Uploads `deploy/nginx/conf.d/*.conf` and matching `deploy/nginx/sites-available/*.conf` files, symlinks them to `sites-enabled/`, validates with `nginx -t` (reverting symlinks on failure), and reloads Nginx.
 
 ---
 
-## Why Ritta?
-
-- **No Heavy CI/CD Agents Required** – Deploy straight from your terminal or CI runner over standard SSH.
-- **Single Source of Truth** – Declarative `rittaConfig.yaml` controls setup, source, files, build, run, proxy, and TLS.
-- **Automated Reverse Proxy & TLS** – Out-of-the-box reverse proxy management and automated Let's Encrypt certificate provisioning.
-- **Zero Server Footprint** – No daemon or agent needs to stay running on your server.
-- **Automated Rollbacks & Concurrency Locks** – Atomic deployments with remote lockfiles (`/tmp/ritta-<hash>.lock`) and git rollbacks on failure.
-
----
-
-## Deployment Lifecycle
-
-When you run `ritta deploy`, Ritta executes the following pipeline:
-
-| Step | Phase | Description |
-|:----:|:------|:------------|
-| **1** | **Connect** | Establishes SSH connection with key-based authentication (passphrase-supported) |
-| **2** | **Lock** | Acquires a remote deployment mutex (`/tmp/ritta-<hash>.lock`) to prevent concurrent runs |
-| **3** | **Authenticate** | Authenticates `sudo` credentials if non-root (bypasses prompt for `root`) |
-| **4** | **Setup** | Uploads and executes your server provisioning script (`rittaScript.sh`) |
-| **5** | **Source** | Clones/pulls the target Git branch or verifies existing remote application directory |
-| **6** | **Environment & Files** | Uploads `.env` files and configured files via SFTP |
-| **7** | **Build** | Runs your application build command remotely |
-| **8** | **Run** | Starts your application (supports background daemons, systemd, PM2, Docker, nohup) |
-| **9** | **Health Check** | Polls your health check command until healthy or timeout |
-| **10** | **TLS Bootstrapping** | Pre-provisions Let's Encrypt SSL certificates via webroot HTTP challenges |
-| **11** | **Reverse Proxy** | Syncs Nginx site configs, validates with `nginx -t`, and reloads the proxy |
-
----
-
-## Supported Providers
-
-### Reverse Proxy Providers
-
-Ritta features a modular reverse proxy architecture handling virtual hosts, upstream routing, syntax validation, and zero-downtime reloads.
-
-| Provider | Value in `rittaConfig.yaml` | Features & Behavior |
-|:---------|:---------------------------|:--------------------|
-| **Nginx** | `nginx` | • Syncs `deploy/nginx/conf.d/*.conf` $\rightarrow$ `/etc/nginx/conf.d/`<br>• Syncs `deploy/nginx/sites-available/*.conf` $\rightarrow$ `/etc/nginx/sites-available/`<br>• Selectively symlinks matching sites to `/etc/nginx/sites-enabled/` based on `--env`<br>• Validates with `sudo nginx -t` and reloads via `systemctl reload nginx`<br>• Automatically rolls back symlinks if validation fails |
-
----
-
-### TLS Providers
-
-Ritta automates SSL/TLS certificate issuance, challenge routing, and renewal setup.
-
-| Provider | Value in `rittaConfig.yaml` | Features & Behavior |
-|:---------|:---------------------------|:--------------------|
-| **Let's Encrypt / Certbot** | `letsencrypt` or `certbot` | • Bootstraps temporary HTTP server blocks to answer ACME challenges<br>• Obtains certificates non-interactively via `certbot certonly --webroot -w /var/www/certbot`<br>• Discovers domains from `domains` list or directly from `sites-available/*.conf`<br>• Supports `--email` or `--register-unsafely-without-email` |
-
----
-
-## Getting Started
+## Setup Guide
 
 ### Prerequisites
 
-- **Local Machine**:
-  - Go **1.22+** (if compiling from source)
-  - Optional audio player for music: `mpv` or `pw-play` (PipeWire) `:)`
-- **Remote Server**:
-  - Linux server (Ubuntu 20.04/22.04/24.04 or Debian recommended)
-  - SSH access (private key authentication)
-  - Sudo or root privileges
+- **Local:** Go **1.22+** (only if building from source)
+- **Remote Server:** Linux (Ubuntu/Debian recommended), SSH key access, and `sudo` or `root` privileges
 
 ### Installation
 
-Download the pre-compiled binary from the `bin` directory or releases, or build from source:
+Download a binary from [Releases](https://github.com/Ermi9s/Ritta/releases), or build from source:
 
 ```bash
-git clone https://github.com/your-username/ritta.git
-cd ritta
+git clone https://github.com/Ermi9s/Ritta.git
+cd Ritta
 go build -o bin/ritta cmd/main.go
 sudo cp bin/ritta /usr/local/bin/ritta
 ```
 
----
+### Step-by-Step Setup
 
-### Quick Start
-
-#### 1. Initialize a new project
-
-Run `ritta init` in your project root:
+#### 1. Initialize your project
 
 ```bash
 ritta init
 ```
 
-This scaffolds:
-- `rittaConfig.yaml` – Central deployment configuration.
-- `rittaScript.sh` – Remote server bootstrap script.
-- `deploy/.env.deploy.example` – Deployment credentials template.
-- `deploy/nginx/conf.d/global.conf` – Shared Nginx HTTP-context directives.
-- `deploy/nginx/sites-available/app.example.com.conf` – Starter reverse proxy virtual host.
+This creates:
+- `rittaConfig.yaml` — central deployment configuration
+- `rittaScript.sh` — remote server setup script
+- `deploy/.env.deploy.example` — server credentials template
+- `deploy/nginx/conf.d/global.conf` — shared Nginx settings (rate limits, WebSocket map)
+- `deploy/nginx/sites-available/app.example.com.conf` — starter Nginx site config
 
-#### 2. Configure deployment credentials
-
-Copy the example file and fill in your remote VPS credentials:
+#### 2. Add server credentials
 
 ```bash
 cp deploy/.env.deploy.example .env.deploy
 ```
+
+Fill in `.env.deploy` (automatically added to `.gitignore` by `ritta init`):
 
 ```env
 VPS_HOST=203.0.113.10
@@ -177,10 +98,7 @@ VPS_PORT=22
 VPS_KEY=~/.ssh/id_ed25519
 ```
 
-> [!TIP]
-> `.env.deploy` is automatically added to `.gitignore` by `ritta init` to protect your secrets.
-
-#### 3. Customize `rittaConfig.yaml`
+#### 3. Configure `rittaConfig.yaml`
 
 ```yaml
 local_project_root: ./
@@ -191,7 +109,7 @@ setup_config:
   script: ./rittaScript.sh
 
 source:
-  type: git
+  type: git # or "existing" if the code is already on the server
   repository: "git@github.com:you/myapp.git"
   branch: main
 
@@ -224,217 +142,97 @@ tls:
   email: admin@example.com
 ```
 
-#### 4. Validate and Deploy
+#### 4. Configure Nginx (choose one option)
+
+* **Option A — Write or edit configs yourself:**
+  Edit or replace files in `deploy/nginx/sites-available/` directly.
+* **Option B — Generate configs from `rittaConfig.yaml`:**
+  Add your `domains` (host, port, `tls`, `env`) in `rittaConfig.yaml` and run:
+  ```bash
+  ritta nginx generate rittaConfig.yaml
+  ```
+  This creates `deploy/nginx/sites-available/<host>.conf` (or `<host>.staging.conf` when `env: staging`), removes `app.example.com.conf`, and skips existing files unless `--force` is passed.
+
+#### 5. Validate and Deploy
 
 ```bash
-# Validate syntax and rules
-ritta validate
-
-# Deploy application
-ritta deploy
-
-# Or deploy specifically to an environment tier
-ritta deploy --env production
+ritta validate rittaConfig.yaml
+ritta deploy rittaConfig.yaml
 ```
+
+To update **only** Nginx configs later without rebuilding or restarting your app:
+
+```bash
+ritta nginx sync rittaConfig.yaml
+```
+
+---
+
+## Environments (`--env`) & Credentials
+
+### How `--env` Works (`all`, `staging`, `production`)
+
+The `--env` flag on `ritta deploy` and `ritta nginx sync` controls **which site configs in `deploy/nginx/sites-available/*.conf` are uploaded and enabled** on the remote server:
+
+| Flag | Which `sites-available/*.conf` files are synced & enabled | Use case |
+|:-----|:----------------------------------------------------------|:---------|
+| `--env all` *(default)* | **All** `.conf` files in `deploy/nginx/sites-available/` | Single-environment servers or syncing everything at once |
+| `--env staging` | **Only** files whose name contains `staging` (e.g. `api.example.com.staging.conf`, `staging.app.conf`) | Deploying/updating only staging virtual hosts |
+| `--env production` *(or `prod`)* | **Only** files whose name does **not** contain `staging` (e.g. `app.example.com.conf`) | Deploying/updating production virtual hosts without touching staging |
+
+> [!NOTE]
+> `conf.d/*.conf` (like `global.conf`) is always synced regardless of `--env`. When using `ritta nginx generate`, any domain with `env: staging` whose host doesn't already contain `"staging"` is automatically written as `<host>.staging.conf` so `--env` filtering works out of the box.
+
+### Variable Expansion & `.env.deploy`
+
+`rittaConfig.yaml` expands `${VAR}` and `${VAR:-default}` using the first value found in this order:
+1. Shell environment variables
+2. `.env.deploy` in the project root
+3. `deploy/.env.deploy`
+4. `.env` in the project root
+5. Built-in fallbacks (`VPS_HOST` → `SERVER_HOST`, `VPS_KEY` → `SERVER_SSH_KEY_PATH`)
 
 ---
 
 ## CLI Reference
 
-### Summary of Commands
-
-| Command | Syntax | Description |
-|:--------|:-------|:------------|
-| **`ritta`** | `ritta [flags]` | Root command; displays version and help |
-| **`ritta init`** | `ritta init [path] [flags]` | Scaffolds config, setup script, and `deploy/` templates |
-| **`ritta validate`** | `ritta validate [path] [flags]` | Validates configuration files against schema rules |
-| **`ritta deploy`** | `ritta deploy [path] [flags]` | Executes the full remote deployment pipeline |
-| **`ritta nginx sync`** | `ritta nginx sync [path] [flags]` | Syncs, validates, and reloads remote Nginx configurations |
-
----
-
-### `ritta init`
-
-Initializes Ritta in the current directory or target path:
-
-```bash
-ritta init [path]
-```
-
-**Flags:**
-- `-p, --path <string>` – Target directory (default: `./`).
-- `-d, --dir <string>` – Alias for `--path`.
-
----
-
-### `ritta validate`
-
-Validates required fields, port boundaries, provider types, and syntax:
-
-```bash
-ritta validate [path]
-```
-
-**Flags:**
-- `-f, --file <string>` – Path to configuration file (default: `./`).
-
----
-
-### `ritta deploy`
-
-Executes the remote deployment pipeline:
-
-```bash
-ritta deploy [path] [flags]
-```
-
-**Flags:**
-- `-f, --file <string>` – Path to configuration file (default: `./`).
-- `-e, --env <string>` – Target environment filter (`all`, `staging`, `production`) (default: `all`).
-- `-s, --scan-env` – Automatically scan and upload discovered `.env` files.
-
-**Examples:**
-```bash
-# Standard deployment
-ritta deploy
-
-# Target production environment only
-ritta deploy --env production
-
-# Deploy a specific config file and scan environment files
-ritta deploy staging.yaml --env staging --scan-env
-```
-
----
-
-### `ritta nginx sync`
-
-Synchronizes local Nginx configurations to the server without running application builds or restarts:
-
-```bash
-ritta nginx sync [config] [flags]
-```
-
-**Flags:**
-- `-e, --env <string>` – Target environment filter (`all`, `staging`, `production`) (default: `all`).
-
-**Examples:**
-```bash
-# Sync all Nginx sites
-ritta nginx sync
-
-# Sync only staging virtual hosts
-ritta nginx sync --env staging
-```
+| Command | Description | Key Flags |
+|:--------|:------------|:----------|
+| `ritta init [path]` | Scaffolds `rittaConfig.yaml`, `rittaScript.sh`, and `deploy/` | `-p, --path`, `-d, --dir` |
+| `ritta validate [path]` | Validates `rittaConfig.yaml` before deploying | `-f, --file`, `-p, --path` |
+| `ritta deploy [path]` | Runs the full remote deployment pipeline | `-f, --file`, `--env` (`all`\|`staging`\|`production`), `-s, --scan-env` |
+| `ritta nginx generate [config]` | Generates `deploy/nginx/sites-available/*.conf` from `domains` | `-f, --force` |
+| `ritta nginx sync [config]` | Syncs, tests (`nginx -t`), and reloads remote Nginx configs | `--env` (`all`\|`staging`\|`production`) |
 
 ---
 
 ## Configuration Reference (`rittaConfig.yaml`)
 
-| Field | Type | Required | Default | Description |
-|:------|:----:|:--------:|:-------:|:------------|
-| `local_project_root` | String | ✅ Yes | `.` | Root directory of the local project. |
-| `remote_project_root` | String | ✅ Yes | — | Remote destination path on the server. |
-| `deploy_dir` | String | ❌ No | `./deploy` | Path to local deployment directory containing Nginx configs and templates. |
-| `setup_config.script` | String | ❌ No | `./rittaScript.sh` | Remote provisioning shell script executed with `sudo`. |
-| `source.type` | String | ✅ Yes | — | `"git"` (pulls repository) or `"existing"` (uses current remote directory). |
-| `source.repository` | String | Conditional | — | Repository URL (required if `source.type` is `"git"`). |
-| `source.branch` | String | Conditional | `main` | Git branch to checkout. |
-| `server.host` | String | ✅ Yes | — | Server hostname or IP (supports `${VAR}` expansion). |
-| `server.user` | String | ✅ Yes | `root` | SSH user (must have sudo privileges; bypasses sudo prompt if `root`). |
-| `server.port` | Integer | ❌ No | `22` | SSH port (1–65535). |
-| `server.key` | String | ✅ Yes | `~/.ssh/id_ed25519` | Path to local SSH private key. |
-| `file` | Array | ❌ No | `[]` | Explicit files/directories to transfer via SFTP. |
-| `file[].from` | String | Required in item | — | Source path relative to `local_project_root`. |
-| `file[].to` | String | Required in item | — | Destination path relative to `remote_project_root`. |
-| `build.command` | String | ❌ No | `""` | Remote application build command. |
-| `run.command` | String | ✅ Yes | `""` | Remote application startup command (auto-daemonized in nohup if needed). |
-| `health.command` | String | ❌ No | `""` | Command to verify application health remotely. |
-| `proxy.provider` | String | ❌ No | `""` | Reverse proxy provider (e.g. `nginx`). |
-| `domains` | Array | ❌ No | `[]` | Domain routing definitions. |
-| `domains[].host` | String | Required in item | — | Host domain (e.g. `app.example.com`). |
-| `domains[].port` | Integer | Required in item | — | Upstream port to proxy traffic to. |
-| `domains[].tls` | Boolean | ❌ No | `false` | Whether to issue an SSL certificate for this domain. |
-| `domains[].env` | String | ❌ No | `""` | Environment scope (`staging`, `production`). |
-| `tls.provider` | String | ❌ No | `""` | TLS provider (e.g. `letsencrypt`, `certbot`). |
-| `tls.email` | String | Conditional | `""` | Email for Let's Encrypt registration and notifications. |
+| Field | Required | Default | Description |
+|:------|:--------:|:-------:|:------------|
+| `local_project_root` | ✅ | `.` | Local project root |
+| `remote_project_root` | ✅ | — | Remote destination path on the server |
+| `deploy_dir` | ❌ | `./deploy` | Local directory for Nginx configs & `.env.deploy.example` |
+| `setup_config.script` | ❌ | `./rittaScript.sh` | Remote bootstrap script run with `sudo` |
+| `source.type` | ✅ | — | `"git"` or `"existing"` |
+| `source.repository` | If `git` | — | Git repository URL |
+| `source.branch` | If `git` | `main` | Git branch to deploy |
+| `server.host` | ✅ | — | Server IP or hostname |
+| `server.user` | ✅ | `root` | SSH user (prompts for `sudo` password if not `root`) |
+| `server.port` | ❌ | `22` | SSH port |
+| `server.key` | ✅ | `~/.ssh/id_ed25519` | Path to local SSH private key |
+| `file` | ❌ | `[]` | List of `{from, to}` paths to copy via SFTP |
+| `build.command` | ❌ | `""` | Remote build command |
+| `run.command` | ✅ | `""` | Remote start command |
+| `health.command` | ❌ | `""` | Remote health check command |
+| `proxy.provider` | ❌ | `""` | Reverse proxy provider (`nginx`) |
+| `domains` | ❌ | `[]` | List of `{host, port, tls, env}` entries |
+| `tls.provider` | ❌ | `""` | TLS provider (`letsencrypt` / `certbot`) |
+| `tls.email` | ❌ | `""` | Email for Let's Encrypt registration |
 
 ---
 
-## Deployment Directory & Nginx Structure
+## Contributing & License
 
-When using `deploy_dir` (default: `./deploy`), Ritta manages Nginx modularly:
-
-```text
-deploy/
-├── .env.deploy.example
-└── nginx/
-    ├── conf.d/
-    │   └── global.conf              # Uploaded to /etc/nginx/conf.d/global.conf
-    └── sites-available/
-        ├── app.example.com.conf     # Uploaded to /etc/nginx/sites-available/
-        └── staging.example.com.conf # Uploaded to /etc/nginx/sites-available/
-```
-
-### Environment Scoping Rules
-- Site files containing `staging` in their filename are activated during `--env staging` or `--env all`.
-- Non-staging site files are activated during `--env production` or `--env all`.
-- Symlinks are created at `/etc/nginx/sites-enabled/<name>.conf` pointing to `/etc/nginx/sites-available/<name>.conf`.
-
----
-
-## Environment & Credential Management
-
-### Variable Expansion
-`rittaConfig.yaml` supports dynamic expansion:
-```yaml
-server:
-  host: ${VPS_HOST}
-  user: ${VPS_USER:-root}
-  port: ${VPS_PORT:-22}
-  key: ${VPS_KEY}
-```
-
-### Loading Order
-Values are sourced in the following order of precedence:
-1. Environment variables exported in your current shell
-2. `.env.deploy` in project root
-3. `deploy/.env.deploy`
-4. `.env` in project root
-5. Built-in smart fallbacks (`VPS_HOST` $\rightarrow$ `SERVER_HOST`, `VPS_KEY` $\rightarrow$ `SERVER_SSH_KEY_PATH`)
-
----
-
-## Terminal UI & Scrollable Logs
-
-Ritta provides an interactive BubbleTea terminal UI during deployments:
-
-- **Scrollable Output**: Use `↑` / `↓` or `k` / `j` to scroll line-by-line.
-- **Page Scrolling**: Use `PgUp` / `PgDn` to navigate large log outputs.
-- **Top / Bottom**: Use `Home` / `g` to jump to the top, and `End` / `G` to jump to latest logs.
-- **Thread-Safe**: Logs from SSH commands, environment scanners, and proxy providers are synchronized to prevent visual corruption.
-
----
-
-## Safety, Rollback & Locking
-
-### Concurrency Protection
-Before deploying, Ritta obtains an atomic remote lock at `/tmp/ritta-<hash>.lock`. If another deployment is active for the same remote project root, Ritta aborts immediately to avoid corrupted states. The lock is cleanly released upon completion or failure.
-
-### Automatic Nginx Rollback
-If `nginx -t` validation fails during directory synchronization or domain configuration, Ritta automatically rolls back newly created symlinks in `/etc/nginx/sites-enabled/`, leaving your existing production proxy configurations intact.
-
-### Automatic Git Rollback
-If a failure occurs during the **build**, **run**, or **health check** phases of a Git-based deployment, Ritta automatically rolls back to the previous stable commit and restores the working state.
-
----
-
-## Contributing
-
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) to learn how to get started, report issues, and submit pull requests.
-
----
-
-## License
-
-Ritta is open-source software released under the [MIT License](LICENSE).
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+Released under the [MIT License](LICENSE).
