@@ -7,6 +7,7 @@ import (
 	"ritta/internal/config"
 	"ritta/internal/logger"
 	"ritta/internal/proxy"
+	proxyproviders "ritta/internal/proxy/proxy.providers"
 	rittaSSH "ritta/internal/ssh"
 	"ritta/internal/ui"
 
@@ -14,7 +15,10 @@ import (
 	"golang.org/x/term"
 )
 
-var nginxEnv string
+var (
+	nginxEnv           string
+	nginxGenerateForce bool
+)
 
 var nginxCmd = &cobra.Command{
 	Use:   "nginx",
@@ -94,14 +98,65 @@ var nginxSyncCmd = &cobra.Command{
 	},
 }
 
+var nginxGenerateCmd = &cobra.Command{
+	Use:   "generate [config]",
+	Short: ui.HomeDescriptionStyle.Render("Generate local deploy/nginx site configs from domains in rittaConfig.yaml"),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		targetFile := "./"
+		if len(args) > 0 {
+			targetFile = args[0]
+		}
+
+		cfg, err := config.LoadConfig(targetFile)
+		if err != nil {
+			return fmt.Errorf("loading config: %w", err)
+		}
+		if err := config.Validate(cfg); err != nil {
+			return fmt.Errorf("invalid config: %w", err)
+		}
+
+		deployDir := cfg.DeployDir
+		if deployDir == "" {
+			deployDir = "./deploy"
+		}
+
+		res, err := proxyproviders.GenerateLocalConfigs(deployDir, cfg.Domains, nginxGenerateForce)
+		if err != nil {
+			return fmt.Errorf("generating nginx configs: %w", err)
+		}
+
+		for _, path := range res.Created {
+			ui.Success(fmt.Sprintf("Generated %s", path))
+		}
+		for _, path := range res.Skipped {
+			ui.Warning(fmt.Sprintf("Skipped existing %s (use --force to overwrite)", path))
+		}
+		for _, path := range res.Removed {
+			ui.Info(fmt.Sprintf("Removed placeholder %s", path))
+		}
+
+		ui.Success("Nginx configs ready! Run 'ritta nginx sync' or 'ritta deploy' to apply them remotely.")
+		return nil
+	},
+}
+
 func init() {
 	rootCmd.AddCommand(nginxCmd)
 	nginxCmd.AddCommand(nginxSyncCmd)
+	nginxCmd.AddCommand(nginxGenerateCmd)
 
 	nginxSyncCmd.Flags().StringVar(
 		&nginxEnv,
 		"env",
 		"all",
 		"Target environment for Nginx configs (all, staging, production)",
+	)
+
+	nginxGenerateCmd.Flags().BoolVarP(
+		&nginxGenerateForce,
+		"force",
+		"f",
+		false,
+		"Overwrite existing site config files in deploy/nginx/sites-available",
 	)
 }

@@ -42,13 +42,15 @@ var initCmd = &cobra.Command{
 		fmt.Println("    1. Configure deployment environment credentials")
 		ui.Command("cp deploy/.env.deploy.example .env.deploy")
 
-		fmt.Println("    2. Edit configuration")
-		ui.Command("ritta letsconfig rittaConfig.yaml")
+		fmt.Println("    2. Configure Nginx (choose one option):")
+		fmt.Println("       Option A: Write/edit Nginx configs yourself in deploy/nginx/sites-available/")
+		fmt.Println("       Option B: Add your domains & ports in rittaConfig.yaml, then generate configs:")
+		ui.Command("ritta nginx generate rittaConfig.yaml")
 
 		fmt.Println("    3. Validate configuration")
 		ui.Command("ritta validate rittaConfig.yaml")
 
-		fmt.Println("    4. Deploy")
+		fmt.Println("    4. Deploy (or sync Nginx configs with: ritta nginx sync rittaConfig.yaml)")
 		ui.Command("ritta deploy rittaConfig.yaml")
 		return nil
 	},

@@ -264,3 +264,104 @@ func TestNginx_SyncNginx_ArchivesLegacyConfigsAndUploads(t *testing.T) {
 		t.Errorf("expected upload to /etc/nginx/sites-available/app.example.com.conf")
 	}
 }
+
+func TestGenerateConfig_TLS(t *testing.T) {
+	domain := config.Domain{Host: "api.example.com", Port: 4000, TLS: true}
+	conf := GenerateConfig(domain)
+
+	checks := []string{
+		"listen 80;",
+		"listen 443 ssl;",
+		"server_name api.example.com;",
+		"return 301 https://$host$request_uri;",
+		"/etc/letsencrypt/live/api.example.com/fullchain.pem;",
+		"/etc/letsencrypt/live/api.example.com/privkey.pem;",
+		"limit_req zone=app_general burst=40 nodelay;",
+		"proxy_pass http://127.0.0.1:4000;",
+	}
+	for _, want := range checks {
+		if !strings.Contains(conf, want) {
+			t.Errorf("GenerateConfig(TLS=true) missing %q in:\n%s", want, conf)
+		}
+	}
+}
+
+func TestGenerateLocalConfigs(t *testing.T) {
+	t.Run("errors when domains are empty", func(t *testing.T) {
+		deployDir := filepath.Join(t.TempDir(), "deploy")
+		if _, err := GenerateLocalConfigs(deployDir, nil, false); err == nil {
+			t.Fatal("expected error for empty domains, got nil")
+		}
+	})
+
+	t.Run("writes domain configs, removes placeholder, respects force", func(t *testing.T) {
+		deployDir := filepath.Join(t.TempDir(), "deploy")
+		sitesAvail := filepath.Join(deployDir, "nginx", "sites-available")
+		if err := os.MkdirAll(sitesAvail, 0755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		placeholder := filepath.Join(sitesAvail, "app.example.com.conf")
+		if err := os.WriteFile(placeholder, []byte("placeholder"), 0644); err != nil {
+			t.Fatalf("WriteFile placeholder failed: %v", err)
+		}
+
+		domains := []config.Domain{
+			{Host: "app.myreal.com", Port: 3000, TLS: true, Env: "production"},
+			{Host: "app.myreal.com", Port: 3001, TLS: false, Env: "staging"},
+		}
+		// Use distinct host for staging to test staging filename generation
+		domains[1].Host = "beta.myreal.com"
+
+		res, err := GenerateLocalConfigs(deployDir, domains, false)
+		if err != nil {
+			t.Fatalf("GenerateLocalConfigs failed: %v", err)
+		}
+		if len(res.Created) != 2 {
+			t.Fatalf("expected 2 created files, got %d: %v", len(res.Created), res.Created)
+		}
+		if len(res.Removed) != 1 || res.Removed[0] != placeholder {
+			t.Errorf("expected placeholder %s to be removed, got %v", placeholder, res.Removed)
+		}
+		if _, err := os.Stat(placeholder); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be removed", placeholder)
+		}
+
+		prodConf := filepath.Join(sitesAvail, "app.myreal.com.conf")
+		stagingConf := filepath.Join(sitesAvail, "beta.myreal.com.staging.conf")
+		if _, err := os.Stat(prodConf); err != nil {
+			t.Errorf("expected %s to exist: %v", prodConf, err)
+		}
+		if _, err := os.Stat(stagingConf); err != nil {
+			t.Errorf("expected %s to exist: %v", stagingConf, err)
+		}
+
+		// Custom edit should be skipped when force=false
+		if err := os.WriteFile(prodConf, []byte("# custom"), 0644); err != nil {
+			t.Fatalf("WriteFile custom failed: %v", err)
+		}
+		res2, err := GenerateLocalConfigs(deployDir, domains, false)
+		if err != nil {
+			t.Fatalf("GenerateLocalConfigs(force=false) failed: %v", err)
+		}
+		if len(res2.Skipped) != 2 {
+			t.Errorf("expected 2 skipped files, got %v", res2.Skipped)
+		}
+		data, _ := os.ReadFile(prodConf)
+		if string(data) != "# custom" {
+			t.Errorf("expected custom content to be preserved, got %q", string(data))
+		}
+
+		// force=true should overwrite
+		res3, err := GenerateLocalConfigs(deployDir, domains, true)
+		if err != nil {
+			t.Fatalf("GenerateLocalConfigs(force=true) failed: %v", err)
+		}
+		if len(res3.Created) != 2 {
+			t.Errorf("expected 2 created files with force=true, got %v", res3.Created)
+		}
+		data, _ = os.ReadFile(prodConf)
+		if !strings.Contains(string(data), "server_name app.myreal.com;") {
+			t.Errorf("expected overwritten config for app.myreal.com, got %q", string(data))
+		}
+	})
+}
